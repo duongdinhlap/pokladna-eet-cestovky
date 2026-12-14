@@ -1,0 +1,282 @@
+/**
+ * EET 2.0 klient (zákon č. 180/2026 Sb., rozhraní v4.1).
+ * Sestaví datovou zprávu, podepíše ji (WS-Security, exc-c14n, SHA-256, RSA-SHA256)
+ * a odešle ji (SOAP 1.1). Běží v Deno (Supabase Edge Functions) i v Node 22+.
+ *
+ * Převzato z pokladna-eet (index.html, modul EET) a přepsáno do TypeScriptu.
+ * Klíč se nikdy neopouští server: .p12 se čte jen na serveru (node-forge).
+ */
+// deno-lint-ignore-file no-explicit-any
+import forge from "node-forge";
+
+export const NS = {
+  soap: "http://schemas.xmlsoap.org/soap/envelope/",
+  wsse: "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd",
+  wsu: "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd",
+  ds: "http://www.w3.org/2000/09/xmldsig#",
+  eet: "http://fs.gov.cz/eet/schema/v4",
+};
+
+export type EetEnv = "playground" | "production";
+
+export const URLS: Record<EetEnv, string> = {
+  playground: "https://pg.trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4",
+  production: "https://trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4",
+};
+export const SOAP_ACTION = "http://fs.gov.cz/eet/OdeslaniTrzby";
+export const MAX_MESSAGE_BYTES = 12 * 1024;
+
+export interface SaleData {
+  eic_popl: string;
+  id_jednotky: string | number;
+  id_pokl: string;
+  porad_cis: string;
+  dat_trzby: string;
+  celk_trzba: string;
+  /** Jen pro platby v „omezené síti“ (nabití kreditu / voucher na nespecifikované zboží). NE pro zálohu na zájezd. */
+  urceno_cerp_zuct?: string;
+  /** Jen pro čerpání kreditu z prostředku v omezené síti. NE pro doplatek zájezdu. */
+  cerp_zuct?: string;
+}
+
+export interface Message extends SaleData {
+  uuid_zpravy: string;
+  dat_odesl: string;
+  prvni_zaslani: boolean;
+  overeni?: boolean;
+}
+
+export interface Cert {
+  key: CryptoKey;
+  certB64: string;
+  /** EIČ (DIČ) poplatníka z CN certifikátu */
+  eic: string;
+  notBefore: string;
+  notAfter: string;
+  issuer: string;
+}
+
+export interface EetResult {
+  ok: boolean;
+  pok?: string;
+  test?: boolean;
+  dat_prij?: string | null;
+  kod?: number | "local" | "network" | null;
+  text?: string | null;
+  retry?: boolean;
+  warnings: { kod: number; text: string }[];
+  http?: number;
+  gtid?: string | null;
+  uuid?: string;
+  sent?: Message;
+  raw?: string;
+}
+
+const subtle = () => globalThis.crypto.subtle;
+const utf8 = (s: string) => new TextEncoder().encode(s);
+function b64(buf: ArrayBuffer | Uint8Array): string {
+  const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, Array.from(u.subarray(i, i + 0x8000)));
+  return btoa(s);
+}
+
+/** Datum a čas v pražském čase s posunem, např. 2027-01-05T10:11:12+01:00 */
+export function pragueISO(date: Date | string | number): string {
+  const d = date instanceof Date ? date : new Date(date);
+  const parts: Record<string, string> = {};
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Prague", hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(d).forEach((p) => { parts[p.type] = p.value; });
+  const local = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+  const off = Math.round((local - Math.floor(d.getTime() / 1000) * 1000) / 60000);
+  const sign = off >= 0 ? "+" : "-", a = Math.abs(off);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${sign}${p2(Math.floor(a / 60))}:${p2(a % 60)}`;
+}
+
+/** Částka přesně na 2 desetinná místa; nikdy "-0.00" (XSD CastkaType). */
+export function amount(v: number | string): string {
+  const cents = Math.round(Number(v) * 100);
+  if (!Number.isFinite(cents) || Math.abs(cents) >= 1e10) throw new Error("Částka mimo rozsah");
+  if (cents === 0) return "0.00";
+  return (cents < 0 ? "-" : "") + (Math.abs(cents) / 100).toFixed(2);
+}
+
+export function uuid4(): string {
+  return globalThis.crypto.randomUUID();
+}
+
+const escA = (s: unknown) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")
+  .replace(/\t/g, "&#x9;").replace(/\n/g, "&#xA;").replace(/\r/g, "&#xD;");
+const attrs = (obj: Record<string, unknown>) => Object.keys(obj)
+  .filter((k) => obj[k] !== undefined && obj[k] !== null && obj[k] !== "")
+  .sort().map((k) => ` ${k}="${escA(obj[k])}"`).join("");
+
+/** Kontroly podle XSD (EETXMLSchema.xsd v4.1). */
+export function validate(f: Partial<Message>): string[] {
+  const errs: string[] = [];
+  if (!/^CZ[0-9]{8,10}$/.test(f.eic_popl || "")) errs.push("DIČ (eic_popl) musí mít tvar CZ + 8–10 číslic");
+  const unit = String(f.id_jednotky ?? "");
+  if (/^[0-9]{10}$/.test(unit)) errs.push("Označení evidenční jednotky má 10 číslic – to je IČP, ne evidenční jednotka EET (max. 9 číslic, přiděluje DIS+)");
+  else if (!/^[1-9][0-9]{0,8}$/.test(unit)) errs.push("Označení evidenční jednotky musí být číslo 1–999999999");
+  if (!/^[0-9a-zA-Z.,:;/#\-_ ]{1,20}$/.test(f.id_pokl || "")) errs.push("Označení pokladny: 1–20 znaků (bez diakritiky)");
+  if (!/^[0-9a-zA-Z.,:;/#\-_ ]{1,25}$/.test(f.porad_cis || "")) errs.push("Pořadové číslo: 1–25 znaků");
+  const castka = /^((0|-?[1-9]\d{0,7})\.\d\d|-0\.(0[1-9]|[1-9]\d))$/;
+  for (const k of ["celk_trzba", "urceno_cerp_zuct", "cerp_zuct"] as const) {
+    const v = f[k];
+    if (v === undefined || v === null || v === "") { if (k === "celk_trzba") errs.push("Chybí celková částka"); continue; }
+    if (!castka.test(v)) errs.push(`${k}: neplatný formát částky (${v})`);
+  }
+  const dt = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/;
+  if (!dt.test(f.dat_trzby || "")) errs.push("dat_trzby: neplatný formát");
+  return errs;
+}
+
+/** soap:Body zapsané rovnou v kanonické podobě (Exclusive C14N), aby hash odpovídal serveru. */
+export function buildBody(f: Message, bodyId: string): string {
+  const hl = {
+    uuid_zpravy: f.uuid_zpravy, dat_odesl: f.dat_odesl,
+    prvni_zaslani: f.prvni_zaslani ? "true" : "false", overeni: f.overeni ? "true" : undefined,
+  };
+  const data = {
+    eic_popl: f.eic_popl, id_jednotky: String(f.id_jednotky), id_pokl: f.id_pokl, porad_cis: f.porad_cis,
+    dat_trzby: f.dat_trzby, celk_trzba: f.celk_trzba, urceno_cerp_zuct: f.urceno_cerp_zuct, cerp_zuct: f.cerp_zuct,
+  };
+  return `<soap:Body xmlns:soap="${NS.soap}" xmlns:wsu="${NS.wsu}" wsu:Id="${bodyId}">` +
+    `<eet:Trzba xmlns:eet="${NS.eet}"><eet:Hlavicka${attrs(hl)}></eet:Hlavicka><eet:Data${attrs(data)}></eet:Data></eet:Trzba></soap:Body>`;
+}
+
+export function buildSignedInfo(bodyId: string, digestB64: string): string {
+  return `<ds:SignedInfo xmlns:ds="${NS.ds}">` +
+    `<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>` +
+    `<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>` +
+    `<ds:Reference URI="#${bodyId}"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform></ds:Transforms>` +
+    `<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod><ds:DigestValue>${digestB64}</ds:DigestValue></ds:Reference></ds:SignedInfo>`;
+}
+
+/** Načte .p12 (base64) a importuje klíč do WebCrypto jako neexportovatelný. */
+export async function loadCertificate(p12Base64: string, password: string): Promise<Cert> {
+  const der = forge.util.decode64(p12Base64.replace(/\s+/g, ""));
+  const p12 = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(der), false, password);
+  const oids = forge.pki.oids;
+  const keyBags = ((p12.getBags({ bagType: oids.pkcs8ShroudedKeyBag })[oids.pkcs8ShroudedKeyBag] || []) as any[])
+    .concat((p12.getBags({ bagType: oids.keyBag })[oids.keyBag] || []) as any[]);
+  const certBags = (p12.getBags({ bagType: oids.certBag })[oids.certBag] || []) as any[];
+  if (!keyBags.length || !certBags.length) throw new Error("Soubor .p12 neobsahuje klíč a certifikát");
+  const key = keyBags[0].key;
+  const cert = certBags.map((b) => b.cert).find((c) => c?.publicKey?.n && c.publicKey.n.equals(key.n)) || certBags[0].cert;
+  const certDer = forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes();
+  const pkcs8 = forge.asn1.toDer(forge.pki.wrapRsaPrivateKey(forge.pki.privateKeyToAsn1(key))).getBytes();
+  const ab = new Uint8Array(pkcs8.length);
+  for (let i = 0; i < pkcs8.length; i++) ab[i] = pkcs8.charCodeAt(i) & 255;
+  const cryptoKey = await subtle().importKey("pkcs8", ab, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  return {
+    key: cryptoKey,
+    certB64: forge.util.encode64(certDer),
+    eic: (cert.subject.getField("CN") || {}).value || "",
+    notBefore: cert.validity.notBefore.toISOString(),
+    notAfter: cert.validity.notAfter.toISOString(),
+    issuer: (cert.issuer.getField("CN") || {}).value || "",
+  };
+}
+
+export async function buildEnvelope(f: Message, cert: Pick<Cert, "key" | "certB64">): Promise<string> {
+  const bodyId = "Body-" + uuid4().slice(0, 8), tokId = "X509-" + uuid4().slice(0, 8);
+  const body = buildBody(f, bodyId);
+  const digest = b64(await subtle().digest("SHA-256", utf8(body)));
+  const signedInfo = buildSignedInfo(bodyId, digest);
+  const sig = b64(await subtle().sign({ name: "RSASSA-PKCS1-v1_5" }, cert.key, utf8(signedInfo)));
+  const header = `<soap:Header><wsse:Security xmlns:wsse="${NS.wsse}" xmlns:wsu="${NS.wsu}">` +
+    `<wsse:BinarySecurityToken EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary" ValueType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-x509-token-profile-1.0#X509v3" wsu:Id="${tokId}">${cert.certB64}</wsse:BinarySecurityToken>` +
+    `<ds:Signature xmlns:ds="${NS.ds}">${signedInfo}<ds:SignatureValue>${sig}</ds:SignatureValue>` +
+    `<ds:KeyInfo><wsse:SecurityTokenReference><wsse:Reference URI="#${tokId}" ValueType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-x509-token-profile-1.0#X509v3"></wsse:Reference></wsse:SecurityTokenReference></ds:KeyInfo>` +
+    `</ds:Signature></wsse:Security></soap:Header>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="${NS.soap}">${header}${body}</soap:Envelope>`;
+}
+
+export function parseResponse(xml: string): EetResult {
+  const attr = (el: string, name: string) => {
+    const m = xml.match(new RegExp(`<(?:[\\w-]+:)?${el}\\b[^>]*\\s${name}="([^"]*)"`));
+    return m ? m[1] : null;
+  };
+  const text = (el: string) => {
+    const m = xml.match(new RegExp(`<(?:[\\w-]+:)?${el}\\b[^>]*>([\\s\\S]*?)</(?:[\\w-]+:)?${el}>`));
+    return m ? m[1].trim() : null;
+  };
+  const warnings: { kod: number; text: string }[] = [];
+  xml.replace(/<(?:[\w-]+:)?Varovani\b[^>]*kod_varov="(\d+)"[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?Varovani>/g, (_m, k, t) => {
+    warnings.push({ kod: +k, text: String(t).trim() }); return "";
+  });
+  const pok = attr("Potvrzeni", "pok");
+  if (pok) return { ok: true, pok, test: attr("Potvrzeni", "test") === "true", dat_prij: attr("Hlavicka", "dat_prij"), warnings };
+  const kod = attr("Chyba", "kod");
+  if (kod !== null) return { ok: false, kod: +kod, text: text("Chyba"), test: attr("Chyba", "test") === "true", warnings, retry: +kod < 0 };
+  return { ok: false, kod: null, text: text("faultstring") || "Neznámá odpověď serveru", warnings, retry: true };
+}
+
+export interface SendOptions {
+  env: EetEnv;
+  cert: Pick<Cert, "key" | "certB64">;
+  sale: SaleData;
+  /** false při opakovaném odeslání (prvni_zaslani=false) */
+  first: boolean;
+  /** true = ověřovací režim (nic se neeviduje) */
+  verify?: boolean;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export async function send(o: SendOptions): Promise<EetResult> {
+  const f: Message = {
+    ...o.sale,
+    uuid_zpravy: uuid4(), dat_odesl: pragueISO(new Date()), prvni_zaslani: o.first, overeni: !!o.verify,
+  };
+  const errs = validate(f);
+  if (errs.length) return { ok: false, kod: "local", text: errs.join("; "), retry: false, warnings: [] };
+  const xml = await buildEnvelope(f, o.cert);
+  if (utf8(xml).length > MAX_MESSAGE_BYTES) return { ok: false, kod: "local", text: "Zpráva je větší než 12 kB", retry: false, warnings: [] };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), o.timeoutMs ?? 10000);
+  let res: Response, body: string;
+  try {
+    res = await (o.fetchImpl || fetch)(URLS[o.env], {
+      method: "POST",
+      headers: { "Content-Type": "text/xml; charset=utf-8", SOAPAction: SOAP_ACTION },
+      body: xml, signal: ctl.signal,
+    });
+    body = await res.text();
+  } catch (e: any) {
+    return {
+      ok: false, kod: "network", retry: true, warnings: [], uuid: f.uuid_zpravy, sent: f,
+      text: e?.name === "AbortError" ? "Překročena doba odezvy" : "Síťová chyba: " + (e?.message || e),
+    };
+  } finally { clearTimeout(timer); }
+  const r = parseResponse(body);
+  r.http = res.status;
+  r.gtid = res.headers.get("X-Global-Transaction-Id");
+  r.uuid = f.uuid_zpravy;
+  r.sent = f;
+  r.raw = body.length < 4000 ? body : body.slice(0, 4000);
+  return r;
+}
+
+/** Diagnostika jen pro čtení: stáhne WSDL (nic se neodesílá ani neeviduje). */
+export async function probeWsdl(env: EetEnv, timeoutMs = 8000, fetchImpl: typeof fetch = fetch) {
+  const url = URLS[env] + "?wsdl";
+  const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, { signal: ctl.signal });
+    const txt = await res.text();
+    return {
+      ok: res.ok && /definitions/.test(txt) && /OdeslaniTrzby/.test(txt),
+      http: res.status, ms: Date.now() - t0, url,
+      service: (txt.match(/<(?:\w+:)?service\s+name="([^"]+)"/) || [])[1] || null,
+    };
+  } catch (e: any) {
+    return { ok: false, http: null, ms: Date.now() - t0, url, error: e?.name === "AbortError" ? "timeout" : String(e?.message || e) };
+  } finally { clearTimeout(timer); }
+}
