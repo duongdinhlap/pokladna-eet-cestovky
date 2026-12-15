@@ -62,7 +62,10 @@ tisk 58/80 mm/A4, PDF, CSV (středník, UTF-8 / Windows-1250).*
    select id, 'admin' from auth.users where email = 'EMAIL-ADMIN-CỦA-BẠN';
    ```
    Các nhân viên khác: admin tự tạo trong app, mục **Nastavení → Uživatelé**.
-5. Đẩy 3 edge function lên (cần Node 22 trên máy tính):
+5. Cài 3 edge function. **Cách dễ (chỉ dùng trình duyệt):** Supabase → **Edge Functions → Deploy a new function →
+   Via Editor**, đặt tên đúng `eet-send` / `eet-diagnostics` / `admin-users`, xoá code mẫu, dán toàn bộ file tương ứng
+   trong thư mục `supabase/dashboard/` → **Deploy**. (Các file này được tạo bằng `node scripts/bundle-functions.mjs`.)
+   **Hoặc** bằng dòng lệnh (cần Node 22 trên máy tính):
    ```bash
    npx supabase login
    ```
